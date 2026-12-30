@@ -1,0 +1,126 @@
+import json
+import sqlite3
+from datetime import datetime, timezone
+
+import rclpy
+from rclpy.node import Node
+from std_msgs.msg import String
+
+
+class ObjectMemory(Node):
+
+    def __init__(self):
+        super().__init__('object_memory')
+
+        self.db_path = '/mnt/d/CODE/Robot_Task/data/object_memory.db'
+        self.conn = sqlite3.connect(self.db_path)
+
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS detections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                color TEXT NOT NULL,
+                area INTEGER,
+                center_x INTEGER,
+                center_y INTEGER,
+                detected_at TEXT NOT NULL,
+                object_label TEXT,
+                width INTEGER,
+                height INTEGER
+            )
+        """)
+        # Add new fields to an existing database without deleting old records.
+        existing_columns = {
+            row[1] for row in self.conn.execute(
+                "PRAGMA table_info(detections)"
+            ).fetchall()
+        }
+
+        for column, definition in (
+            ("object_label", "TEXT"),
+            ("width", "INTEGER"),
+            ("height", "INTEGER")
+        ):
+            if column not in existing_columns:
+                self.conn.execute(
+                    f"ALTER TABLE detections ADD COLUMN {column} {definition}"
+                )
+
+        self.conn.commit()
+
+        self.last_saved = {}
+
+        self.subscription = self.create_subscription(
+            String,
+            '/commander/detections',
+            self.detection_callback,
+            10
+        )
+
+        self.get_logger().info('Object memory started. SQLite database ready.')
+
+    def detection_callback(self, msg):
+        try:
+            detections = json.loads(msg.data)
+            now = datetime.now(timezone.utc).isoformat()
+
+            saved_this_callback = set()
+
+            for item in detections:
+                color = item.get('color')
+                if not color or color in saved_this_callback:
+                    continue
+
+                # Save at most one record per colour every three seconds.
+                previous = self.last_saved.get(color)
+                if previous and (
+                    datetime.now(timezone.utc) - previous
+                ).total_seconds() < 3:
+                    continue
+
+                self.conn.execute("""
+                    INSERT INTO detections
+                    (color, area, center_x, center_y, detected_at,
+                     object_label, width, height)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    color,
+                    item.get('area'),
+                    item.get('center_x'),
+                    item.get('center_y'),
+                    now,
+                    item.get('object_label', f'{color}_region'),
+                    item.get('width'),
+                    item.get('height')
+                ))
+
+                saved_this_callback.add(color)
+
+            for color in saved_this_callback:
+                self.last_saved[color] = datetime.now(timezone.utc)
+
+            self.conn.commit()
+
+        except Exception as error:
+            self.get_logger().error(f'Memory error: {error}')
+
+    def destroy_node(self):
+        self.conn.close()
+        super().destroy_node()
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = ObjectMemory()
+
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

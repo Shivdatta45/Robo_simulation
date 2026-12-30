@@ -1,0 +1,334 @@
+import sqlite3
+import uuid
+import json
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+
+ROOT = Path("/mnt/d/CODE/Robot_Task")
+DB = ROOT / "data" / "object_memory.db"
+
+app = FastAPI(
+    title="Robot Task Commander API",
+    description="Natural language task planning and robot memory API",
+    version="1.0.0"
+)
+
+PLACES = {"home", "living_room", "kitchen", "bedroom"}
+
+def connect():
+    conn = sqlite3.connect(DB)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def initialize():
+    with connect() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS command_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                command TEXT NOT NULL,
+                status TEXT NOT NULL,
+                plan_id TEXT,
+                created_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS plans (
+                id TEXT PRIMARY KEY,
+                command TEXT NOT NULL,
+                actions TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+
+initialize()
+
+class CommandRequest(BaseModel):
+    command: str
+
+class PlanAction(BaseModel):
+    action: str
+    place: Optional[str] = None
+    description: Optional[str] = None
+    seconds: Optional[int] = None
+    text: Optional[str] = None
+
+
+def validate_actions(actions):
+    if not isinstance(actions, list) or not 1 <= len(actions) <= 10:
+        raise ValueError("A plan must contain between 1 and 10 actions")
+
+    for item in actions:
+        if not isinstance(item, dict):
+            raise ValueError("Each action must be an object")
+
+        action = item.get("action")
+
+        if action == "navigate_to":
+            if set(item) != {"action", "place"}:
+                raise ValueError("Invalid navigation action")
+            if item["place"] not in PLACES:
+                raise ValueError("Unknown place")
+
+        elif action == "return_home":
+            if set(item) != {"action"}:
+                raise ValueError("Invalid return_home action")
+
+        elif action == "wait":
+            if set(item) != {"action", "seconds"}:
+                raise ValueError("Invalid wait action")
+            seconds = item["seconds"]
+            if isinstance(seconds, bool) or not isinstance(seconds, int):
+                raise ValueError("Wait duration must be an integer")
+            if not 1 <= seconds <= 300:
+                raise ValueError("Wait must be between 1 and 300 seconds")
+
+        elif action == "find_object":
+            if set(item) != {"action", "description"}:
+                raise ValueError("Invalid find_object action")
+            if not isinstance(item["description"], str) or not item["description"].strip():
+                raise ValueError("Object description cannot be empty")
+            if len(item["description"]) > 100:
+                raise ValueError("Object description is too long")
+
+        elif action == "report":
+            if set(item) != {"action", "text"}:
+                raise ValueError("Invalid report action")
+            if not isinstance(item["text"], str) or not item["text"].strip():
+                raise ValueError("Report text cannot be empty")
+
+        else:
+            raise ValueError("Unsupported action")
+
+    return actions
+
+
+def parse_command(command):
+    text = command.lower().strip()
+
+    if not text:
+        return None
+
+    parts = re.split(
+        r"\s*(?:,|;|\band then\b|\bthen\b|\band\b)\s*",
+        text
+    )
+
+    parts = [part.strip() for part in parts if part.strip()]
+
+    actions = []
+
+    for part in parts:
+
+        if part in ("return home", "go home", "head home"):
+            actions.append({"action": "return_home"})
+            continue
+
+        match = re.fullmatch(
+            r"(?:please )?(?:go to|navigate to|move to|head to)\s+(.+)",
+            part
+        )
+        if match:
+            place = match.group(1).strip().replace(" ", "_")
+            actions.append({"action": "navigate_to", "place": place})
+            continue
+
+        match = re.fullmatch(r"wait(?: for)?\s+(\d+)\s+seconds?", part)
+        if match:
+            actions.append({
+                "action": "wait",
+                "seconds": int(match.group(1))
+            })
+            continue
+
+        match = re.fullmatch(
+            r"(?:find|search for|look for)\s+(.+)",
+            part
+        )
+        if match:
+            actions.append({
+                "action": "find_object",
+                "description": match.group(1).strip()
+            })
+            continue
+
+        if part.startswith("report ") or part.startswith("tell me "):
+            actions.append({"action": "report", "text": part})
+            continue
+
+        return None
+
+    try:
+        return validate_actions(actions)
+    except (ValueError, TypeError):
+        return None
+
+
+@app.get("/")
+def home():
+    return {
+        "message": "Robot Task Commander API is running",
+        "docs": "/docs"
+    }
+
+
+@app.get("/health")
+def health():
+    return {"status": "healthy"}
+
+
+@app.post("/api/command")
+def submit_command(request: CommandRequest):
+    command = request.command.strip()
+
+    if not command:
+        raise HTTPException(status_code=400, detail="Command cannot be empty")
+
+    actions = parse_command(command)
+
+    if actions is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Command unclear or invalid. Please specify a supported place or task."
+        )
+
+    plan_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc).isoformat()
+
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO plans VALUES (?, ?, ?, ?, ?)",
+            (plan_id, command, json.dumps(actions), "pending_approval", now)
+        )
+        conn.execute(
+            """INSERT INTO command_history
+            (command, status, plan_id, created_at)
+            VALUES (?, ?, ?, ?)""",
+            (command, "pending_approval", plan_id, now)
+        )
+
+    return {
+        "plan_id": plan_id,
+        "command": command,
+        "actions": actions,
+        "status": "pending_approval",
+        "message": "Plan created. Approval required before execution."
+    }
+
+
+@app.post("/api/plans/{plan_id}/approve")
+def approve_plan(plan_id: str):
+    with connect() as conn:
+        plan = conn.execute(
+            "SELECT * FROM plans WHERE id = ?", (plan_id,)
+        ).fetchone()
+
+        if not plan:
+            raise HTTPException(status_code=404, detail="Plan not found")
+
+        if plan["status"] != "pending_approval":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot approve plan with status: {plan['status']}"
+            )
+
+        conn.execute(
+            "UPDATE plans SET status = 'approved' WHERE id = ?",
+            (plan_id,)
+        )
+        conn.execute(
+            "UPDATE command_history SET status = 'approved' WHERE plan_id = ?",
+            (plan_id,)
+        )
+
+    return {
+        "plan_id": plan_id,
+        "status": "approved",
+        "message": "Plan approved. The ROS 2 executor will process it."
+    }
+
+
+@app.post("/api/plans/{plan_id}/cancel")
+def cancel_plan(plan_id: str):
+    with connect() as conn:
+        plan = conn.execute(
+            "SELECT * FROM plans WHERE id = ?", (plan_id,)
+        ).fetchone()
+
+        if not plan:
+            raise HTTPException(status_code=404, detail="Plan not found")
+
+        if plan["status"] in ("completed", "cancelled"):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Plan already {plan['status']}"
+            )
+
+        conn.execute(
+            "UPDATE plans SET status = 'cancelled' WHERE id = ?",
+            (plan_id,)
+        )
+        conn.execute(
+            "UPDATE command_history SET status = 'cancelled' WHERE plan_id = ?",
+            (plan_id,)
+        )
+
+    return {"plan_id": plan_id, "status": "cancelled"}
+
+
+@app.get("/api/memory")
+def get_memory(color: Optional[str] = None, limit: int = 50):
+    limit = max(1, min(limit, 200))
+
+    with connect() as conn:
+        if color:
+            rows = conn.execute(
+                """SELECT * FROM detections
+                WHERE color = ?
+                ORDER BY id DESC LIMIT ?""",
+                (color.lower(), limit)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM detections ORDER BY id DESC LIMIT ?",
+                (limit,)
+            ).fetchall()
+
+    return {
+        "count": len(rows),
+        "detections": [dict(row) for row in rows]
+    }
+
+
+@app.get("/api/history")
+def get_history(limit: int = 50):
+    limit = max(1, min(limit, 200))
+
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT * FROM command_history
+            ORDER BY id DESC LIMIT ?""",
+            (limit,)
+        ).fetchall()
+
+    return {"count": len(rows), "history": [dict(row) for row in rows]}
+
+
+@app.get("/api/plans/{plan_id}")
+def get_plan(plan_id: str):
+    with connect() as conn:
+        plan = conn.execute(
+            "SELECT * FROM plans WHERE id = ?", (plan_id,)
+        ).fetchone()
+
+    if not plan:
+        raise HTTPException(status_code=404, detail="Plan not found")
+
+    result = dict(plan)
+    result["actions"] = json.loads(result["actions"])
+    return result

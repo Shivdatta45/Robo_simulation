@@ -1,0 +1,20 @@
+places:
+  - name: home
+    x: -2.0
+    y: -0.5
+    yaw: 0.0
+
+  - name: living_room
+    x: -1.0
+    y: -0.5
+    yaw: 0.0
+
+  - name: kitchen
+    x: 0.0
+    y: -0.5
+    yaw: 0.0
+
+  - name: bedroom
+    x: 1.0
+    y: -0.5
+    yaw: 0.0

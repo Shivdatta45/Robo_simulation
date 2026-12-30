@@ -1,0 +1,7 @@
+[console_scripts]
+commander = robot_commander.commander:main
+object_detector = robot_commander.object_detector:main
+object_localizer = robot_commander.object_localizer:main
+object_memory = robot_commander.memory_node:main
+plan_executor = robot_commander.plan_executor:main
+
